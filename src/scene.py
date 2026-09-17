@@ -28,6 +28,7 @@ class Scene:
 
         # Open3D Mesh laden (für Visualisierung und TSDF)
         self.mesh = o3d.io.read_triangle_mesh(stl_path)
+        self.mesh.orient_triangles()
         self.mesh.compute_vertex_normals()
         self.mesh.scale(0.001, center=[0, 0, 0])  # mm → Meter
 
