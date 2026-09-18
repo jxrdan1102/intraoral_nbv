@@ -12,7 +12,13 @@ class VirtualScanner:
         self.near       = 0.005  # 5mm
         self.far        = 0.017  # 17mm
 
-        # Open3D Raycast-Scene aufbauen
+        # Intrinsics berechnen
+        self.fy = (self.img_height / 2) / np.tan(np.radians(self.fov / 2))
+        self.fx = self.fy  # quadratische Pixel
+        self.cx = self.img_width  / 2
+        self.cy = self.img_height / 2
+
+        # Open3D Raycast-Scene
         self.o3d_scene = o3d.t.geometry.RaycastingScene()
         mesh_t = o3d.t.geometry.TriangleMesh.from_legacy(scene.mesh)
         self.o3d_scene.add_triangles(mesh_t)
@@ -20,16 +26,13 @@ class VirtualScanner:
         print(f"Scanner initialisiert (Open3D Raycasting)")
         print(f"FOV: {self.fov}°, Auflösung: {self.img_width}x{self.img_height}")
         print(f"Arbeitsabstand: {self.near*1000:.0f}mm - {self.far*1000:.0f}mm")
+        print(f"Intrinsics: fx={self.fx:.1f}, fy={self.fy:.1f}")
 
-    def scan(self, camera_pos, target_pos, up_vector=None):
-        """
-        Tiefenbild von gegebener Kameraposition aufnehmen.
-        Gibt Punktwolke zurück.
-        """
-        cam_pos    = np.array(camera_pos, dtype=np.float64)
-        target     = np.array(target_pos, dtype=np.float64)
+    def _get_camera_axes(self, camera_pos, target_pos, up_vector=None):
+        """Kamera-Koordinatensystem berechnen"""
+        cam_pos = np.array(camera_pos, dtype=np.float64)
+        target  = np.array(target_pos, dtype=np.float64)
 
-        # Up-Vektor bestimmen
         forward = target - cam_pos
         forward = forward / np.linalg.norm(forward)
 
@@ -40,17 +43,51 @@ class VirtualScanner:
         else:
             up = np.array(up_vector, dtype=np.float64)
 
-        # Kamera-Koordinatensystem
-        right  = np.cross(forward, up)
-        right  = right / np.linalg.norm(right)
+        right   = np.cross(forward, up)
+        right   = right / np.linalg.norm(right)
         up_corr = np.cross(right, forward)
 
-        # FOV
+        return forward, right, up_corr
+
+    def get_extrinsic(self, camera_pos, target_pos, up_vector=None):
+        """4x4 Extrinsic Matrix (Welt → Kamera) für Open3D TSDF"""
+        forward, right, up_corr = self._get_camera_axes(
+            camera_pos, target_pos, up_vector
+        )
+        cam_pos = np.array(camera_pos, dtype=np.float64)
+
+        # Open3D Konvention: X rechts, Y runter, Z vorwärts
+        # Unsere Konvention:  right, up_corr, forward
+        R = np.array([
+            right,          # X = rechts
+            -up_corr,       # Y = runter (negiertes up)
+            forward         # Z = vorwärts
+        ])
+
+        # Translation: Kameraposition in Kamera-Koordinaten
+        t = -R @ cam_pos
+
+        extrinsic = np.eye(4)
+        extrinsic[:3, :3] = R
+        extrinsic[:3,  3] = t
+
+        return extrinsic
+
+    def scan(self, camera_pos, target_pos, up_vector=None):
+        """
+        Scan von gegebener Kameraposition.
+        Gibt zurück: points (N,3), depth_image (H,W), extrinsic (4,4)
+        """
+        cam_pos = np.array(camera_pos, dtype=np.float64)
+        forward, right, up_corr = self._get_camera_axes(
+            camera_pos, target_pos, up_vector
+        )
+
         fov_v = np.radians(self.fov)
         fov_h = fov_v * self.img_width / self.img_height
 
         # Rays generieren
-        rays = []
+        rays = np.zeros((self.img_height, self.img_width, 6), dtype=np.float32)
         for v in range(self.img_height):
             for u in range(self.img_width):
                 x_ndc = (u / self.img_width  - 0.5) * 2
@@ -60,30 +97,38 @@ class VirtualScanner:
                            + x_ndc * np.tan(fov_h/2) * right
                            - y_ndc * np.tan(fov_v/2) * up_corr)
                 ray_dir = ray_dir / np.linalg.norm(ray_dir)
-                rays.append(np.concatenate([cam_pos, ray_dir]))
 
-        rays_np = np.array(rays, dtype=np.float32)
-        rays_t  = o3d.core.Tensor(rays_np, dtype=o3d.core.Dtype.Float32)
+                rays[v, u, :3] = cam_pos
+                rays[v, u, 3:] = ray_dir
+
+        rays_t = o3d.core.Tensor(
+            rays.reshape(-1, 6), dtype=o3d.core.Dtype.Float32
+        )
 
         # Raycasting
         result = self.o3d_scene.cast_rays(rays_t)
         t_hit  = result['t_hit'].numpy().reshape(self.img_height, self.img_width)
 
-        # Punkte berechnen
-        points = []
-        rays_np = rays_np.reshape(self.img_height, self.img_width, 6)
+        # Tiefenbild erstellen (in Metern, 0 = kein Treffer)
+        depth_image = np.zeros((self.img_height, self.img_width), dtype=np.float32)
+        mask = (~np.isinf(t_hit)) & (t_hit >= self.near) & (t_hit <= self.far)
+        depth_image[mask] = t_hit[mask]
 
+        # Punktwolke aus gültigen Punkten
+        points = []
         for v in range(self.img_height):
             for u in range(self.img_width):
-                t = t_hit[v, u]
-                if np.isinf(t) or t < self.near or t > self.far:
-                    continue
-                origin = rays_np[v, u, :3]
-                direction = rays_np[v, u, 3:]
-                point = origin + t * direction
-                points.append(point)
+                if mask[v, u]:
+                    origin = rays[v, u, :3]
+                    direction = rays[v, u, 3:]
+                    point = origin + t_hit[v, u] * direction
+                    points.append(point)
 
-        return np.array(points) if points else np.zeros((0, 3))
+        extrinsic = self.get_extrinsic(camera_pos, target_pos, up_vector)
+
+        return (np.array(points) if points else np.zeros((0, 3)),
+                depth_image,
+                extrinsic)
 
 
 if __name__ == "__main__":
@@ -95,33 +140,13 @@ if __name__ == "__main__":
     center   = scene.center
     bbox_min = scene.bbox_min
 
-    # Kamera von vorne (negative Y) auf den Zahnbogen
-    cam_y      = bbox_min[1] - 0.010  # 10mm vor der Vorderkante
+    cam_y      = bbox_min[1] - 0.010
     cam_pos    = [center[0], cam_y, center[2]]
     target_pos = [center[0], bbox_min[1], center[2]]
 
-    print(f"\nKamera Position: {np.array(cam_pos)*1000} mm")
-    print(f"Abstand zur Vorderkante: 10mm")
-
-    points = scanner.scan(cam_pos, target_pos)
-    print(f"Punktwolke: {len(points)} Punkte")
-
-    if len(points) > 0:
-        pcd = o3d.geometry.PointCloud()
-        pcd.points = o3d.utility.Vector3dVector(points)
-        pcd.paint_uniform_color([1, 0, 0])
-
-        axes = o3d.geometry.TriangleMesh.create_coordinate_frame(
-            size=0.01, origin=center
-        )
-        scene.mesh.paint_uniform_color([0.9, 0.85, 0.7])
-
-        o3d.visualization.draw_geometries(
-            [scene.mesh, pcd, axes],
-            window_name="Erster Scan von vorne",
-            width=1024, height=768
-        )
-    else:
-        print("Keine Punkte")
+    points, depth, extrinsic = scanner.scan(cam_pos, target_pos)
+    print(f"Punkte: {len(points)}")
+    print(f"Depth min: {depth[depth>0].min()*1000:.1f}mm, max: {depth.max()*1000:.1f}mm")
+    print(f"Extrinsic:\n{extrinsic}")
 
     scene.disconnect()
