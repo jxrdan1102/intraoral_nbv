@@ -50,41 +50,52 @@ class NBVPlanner:
 
     def get_fixed_route(self):
         """
-        Feste Startroute die den Zahnbogen systematisch abfährt.
-        5 Positionen: vorne, links, rechts, vorne-links schräg, vorne-rechts schräg
+        Feste Startroute aus gleichmäßig verteilten Oberflächenpunkten.
+        Garantiert dass alle Positionen tatsächlich Oberfläche treffen.
         """
-        c  = self.center
-        mn = self.bbox_min
-        mx = self.bbox_max
-        m  = 0.010  # 10mm Abstand
+        # Mesh in 5 Regionen aufteilen und aus jeder einen Punkt nehmen
+        # Region 1: vorne (niedrige Y-Werte)
+        # Region 2: links (niedrige X-Werte)  
+        # Region 3: rechts (hohe X-Werte)
+        # Region 4: hinten-links (hohe Y, niedrige X)
+        # Region 5: hinten-rechts (hohe Y, hohe X)
 
-        route = [
-            (
-                [c[0],      mn[1] - m, c[2]],
-                [c[0],      mn[1],     c[2]],
-                "vorne-mitte"
-            ),
-            (
-                [mn[0] - m, c[1],      c[2]],
-                [mn[0],     c[1],      c[2]],
-                "links"
-            ),
-            (
-                [mx[0] + m, c[1],      c[2]],
-                [mx[0],     c[1],      c[2]],
-                "rechts"
-            ),
-            (
-                [mn[0] - m, mn[1] - m, c[2]],
-                [mn[0],     mn[1],     c[2]],
-                "vorne-links-schraeg"
-            ),
-            (
-                [mx[0] + m, mn[1] - m, c[2]],
-                [mx[0],     mn[1],     c[2]],
-                "vorne-rechts-schraeg"
-            ),
+        points  = np.asarray(self.scene.mesh.vertices)
+        normals = np.asarray(self.scene.mesh.vertex_normals)
+        c = self.center
+
+        regions = [
+            # (Bedingung, Name)
+            (points[:, 1] < c[1] * 0.5,                              "vorne"),
+            (points[:, 0] < c[0] - 0.015,                            "links"),
+            (points[:, 0] > c[0] + 0.015,                            "rechts"),
+            ((points[:, 1] > c[1]) & (points[:, 0] < c[0]),          "hinten-links"),
+            ((points[:, 1] > c[1]) & (points[:, 0] >= c[0]),         "hinten-rechts"),
         ]
+
+        route = []
+        for mask, name in regions:
+            if mask.sum() == 0:
+                continue
+
+            # Mittelpunkt der Region
+            region_pts = points[mask]
+            region_nrm = normals[mask]
+
+            # Punkt nehmen der am nächsten am Regionsmittelpunkt liegt
+            region_center = region_pts.mean(axis=0)
+            dists = np.linalg.norm(region_pts - region_center, axis=1)
+            idx = dists.argmin()
+
+            pt = region_pts[idx]
+            n  = region_nrm[idx]
+            n  = n / (np.linalg.norm(n) + 1e-8)
+
+            cam_pos    = (pt + n * 0.010).tolist()
+            target_pos = pt.tolist()
+
+            route.append((cam_pos, target_pos, name))
+
         return route
 
     def run_fixed_route(self):
@@ -165,7 +176,7 @@ class NBVPlanner:
 
         return best_pos, best_target, best_score, best_pts
 
-    def run_nbv(self, max_scans=50, min_gain=50):
+    def run_nbv(self, max_scans=50, min_gain=10):
         """NBV-Loop nach der festen Startroute"""
         print(f"\n=== NBV Loop (max {max_scans} Scans) ===\n")
         coverage_history = []
@@ -194,7 +205,7 @@ class NBVPlanner:
 
         return coverage_history
 
-    def run(self, fixed_scans=5, nbv_scans=50, min_gain=50):
+    def run(self, fixed_scans=5, nbv_scans=50, min_gain=10):
         """
         Kombinierter Ansatz:
         1. Feste Startroute
