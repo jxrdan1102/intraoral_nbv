@@ -7,66 +7,67 @@ import open3d as o3d
 
 class TSDFMap:
     def __init__(self, voxel_size=0.001):
-        """
-        Einfaches Voxelgrid für NBV-Planung.
-        voxel_size: Voxelgröße in Metern (0.001 = 1mm)
-        """
-        self.voxel_size  = voxel_size
-        self.scan_count  = 0
-        self.all_points  = []  # alle gescannten Punkte
+        self.voxel_size    = voxel_size
+        self.scan_count    = 0
+        self.all_points    = []
+        self.known_voxels  = set()  # Voxel-Indizes als Set
+        self.hit_triangles = set()  # getroffene Dreiecke (für Coverage)
 
         print(f"Voxelmap initialisiert, Voxelgröße: {voxel_size*1000:.1f}mm")
 
-    def integrate(self, points):
-        """Neue Punktwolke integrieren"""
+    def integrate(self, points, triangle_ids=None):
+        """
+        Punktwolke integrieren.
+        points:       numpy array (N, 3)
+        triangle_ids: numpy array (N,) — welche Dreiecke getroffen wurden
+        """
         if len(points) == 0:
             return
+
+        # Punkte speichern
         self.all_points.append(points)
+
+        # Voxel-Set aktualisieren
+        voxel_indices = set(
+            map(tuple, np.floor(points / self.voxel_size).astype(int))
+        )
+        self.known_voxels.update(voxel_indices)
+
+        # Getroffene Dreiecke speichern
+        if triangle_ids is not None:
+            valid = triangle_ids[triangle_ids >= 0]
+            self.hit_triangles.update(valid.tolist())
+
         self.scan_count += 1
         total = sum(len(p) for p in self.all_points)
-        print(f"Scan {self.scan_count} integriert: {len(points)} neue Punkte, {total} gesamt")
+        print(f"Scan {self.scan_count}: {len(points)} neue Punkte, "
+              f"{len(self.known_voxels)} bekannte Voxel, "
+              f"{len(self.hit_triangles)} getroffene Dreiecke")
+
+    def count_new_voxels(self, points):
+        """Wie viele neue Voxel würden diese Punkte hinzufügen?"""
+        if len(points) == 0:
+            return 0
+        new_voxels = set(
+            map(tuple, np.floor(points / self.voxel_size).astype(int))
+        )
+        return len(new_voxels - self.known_voxels)
 
     def get_pointcloud(self):
         """Alle gescannten Punkte als Punktwolke"""
         if not self.all_points:
             return o3d.geometry.PointCloud()
-
         all_pts = np.vstack(self.all_points)
         pcd = o3d.geometry.PointCloud()
         pcd.points = o3d.utility.Vector3dVector(all_pts)
-
-        # Voxel-Downsampling um Duplikate zu entfernen
         pcd = pcd.voxel_down_sample(self.voxel_size)
         return pcd
 
-    def get_coverage(self, reference_mesh, threshold=0.001):
-        """
-        Surface Coverage berechnen.
-        Wie viel Prozent des Referenz-Meshs wurde abgedeckt?
-        threshold: maximaler Abstand in Metern (1mm)
-        """
-        if not self.all_points:
+    def get_coverage(self, reachable_triangles):
+        """Coverage als Anteil getroffener vs erreichbarer Dreiecke"""
+        if len(reachable_triangles) == 0:
             return 0.0
-
-        # Referenz-Mesh sampeln
-        ref_pcd = reference_mesh.sample_points_uniformly(number_of_points=10000)
-        ref_pts = np.asarray(ref_pcd.points)
-
-        # Gescannte Punkte
-        scanned_pcd = self.get_pointcloud()
-        if len(scanned_pcd.points) == 0:
-            return 0.0
-
-        # Für jeden Referenzpunkt: ist er nah genug an einem gescannten Punkt?
-        scanned_tree = o3d.geometry.KDTreeFlann(scanned_pcd)
-        covered = 0
-        for pt in ref_pts:
-            k, idx, dist = scanned_tree.search_radius_vector_3d(pt, threshold)
-            if k > 0:
-                covered += 1
-
-        coverage = covered / len(ref_pts) * 100
-        return coverage
+        return len(self.hit_triangles) / len(reachable_triangles) * 100
 
 
 if __name__ == "__main__":
