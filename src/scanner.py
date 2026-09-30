@@ -8,9 +8,9 @@ class VirtualScanner:
         # Scanner-Parameter (angelehnt an CEREC Omnicam)
         self.img_width  = 320
         self.img_height = 240
-        self.fov        = 70      # Grad — vertikales FOV
-        self.near       = 0.005  # 5mm
-        self.far        = 0.017  # 17mm
+        self.fov        = 87      # war 70°, korrigiert auf 87° (Omnicam horizontal FOV)
+        self.near       = 0.001  # war 0.005, korrigiert auf 1mm
+        self.far        = 0.040  # war 0.017, korrigiert auf 40mm
 
         # Intrinsics berechnen
         self.fy = (self.img_height / 2) / np.tan(np.radians(self.fov / 2))
@@ -74,11 +74,6 @@ class VirtualScanner:
         return extrinsic
 
     def scan(self, camera_pos, target_pos, up_vector=None):
-        """
-        Scan von gegebener Kameraposition.
-        Gibt zurück: points (N,3), depth_image (H,W), 
-                    extrinsic (4,4), triangle_ids (N,)
-        """
         cam_pos = np.array(camera_pos, dtype=np.float64)
         forward, right, up_corr = self._get_camera_axes(
             camera_pos, target_pos, up_vector
@@ -87,60 +82,36 @@ class VirtualScanner:
         fov_v = np.radians(self.fov)
         fov_h = fov_v * self.img_width / self.img_height
 
-        # Rays generieren
-        rays = np.zeros(
-            (self.img_height, self.img_width, 6), dtype=np.float32
-        )
-        for v in range(self.img_height):
-            for u in range(self.img_width):
-                x_ndc = (u / self.img_width  - 0.5) * 2
-                y_ndc = (v / self.img_height - 0.5) * 2
-                ray_dir = (forward
-                        + x_ndc * np.tan(fov_h/2) * right
-                        - y_ndc * np.tan(fov_v/2) * up_corr)
-                ray_dir = ray_dir / np.linalg.norm(ray_dir)
-                rays[v, u, :3] = cam_pos
-                rays[v, u, 3:] = ray_dir
+        # Rays vektorisiert generieren (kein Python-Loop mehr)
+        u_idx = np.arange(self.img_width)
+        v_idx = np.arange(self.img_height)
+        x_ndc = (u_idx / self.img_width  - 0.5) * 2   # (W,)
+        y_ndc = (v_idx / self.img_height - 0.5) * 2   # (H,)
 
-        rays_t = o3d.core.Tensor(
-            rays.reshape(-1, 6), dtype=o3d.core.Dtype.Float32
-        )
+        # Broadcasting: (H, W, 3)
+        ray_dirs = (forward[np.newaxis, np.newaxis, :]
+                  + x_ndc[np.newaxis, :, np.newaxis] * np.tan(fov_h/2) * right[np.newaxis, np.newaxis, :]
+                  - y_ndc[:, np.newaxis, np.newaxis] * np.tan(fov_v/2) * up_corr[np.newaxis, np.newaxis, :])
+        norms    = np.linalg.norm(ray_dirs, axis=2, keepdims=True)
+        ray_dirs = ray_dirs / norms  # (H, W, 3)
 
-        # Raycasting — jetzt auch primitive_ids
-        result      = self.o3d_scene.cast_rays(rays_t)
-        t_hit       = result['t_hit'].numpy().reshape(
-            self.img_height, self.img_width
-        )
-        prim_ids    = result['primitive_ids'].numpy().reshape(
-            self.img_height, self.img_width
-        )
+        origins = np.broadcast_to(cam_pos, (self.img_height, self.img_width, 3))
+        rays    = np.concatenate([origins, ray_dirs], axis=2).astype(np.float32)
 
-        # Maske gültiger Treffer
-        mask = (~np.isinf(t_hit)) & (t_hit >= self.near) & (t_hit <= self.far)
+        rays_t  = o3d.core.Tensor(rays.reshape(-1, 6), dtype=o3d.core.Dtype.Float32)
+        result  = self.o3d_scene.cast_rays(rays_t)
 
-        # Tiefenbild
-        depth_image = np.zeros(
-            (self.img_height, self.img_width), dtype=np.float32
-        )
-        depth_image[mask] = t_hit[mask]
+        t_hit    = result['t_hit'].numpy().reshape(self.img_height, self.img_width)
+        prim_ids = result['primitive_ids'].numpy().reshape(self.img_height, self.img_width)
 
-        # Punkte und Triangle IDs sammeln
-        points       = []
-        triangle_ids = []
-        for v in range(self.img_height):
-            for u in range(self.img_width):
-                if mask[v, u]:
-                    origin    = rays[v, u, :3]
-                    direction = rays[v, u, 3:]
-                    point     = origin + t_hit[v, u] * direction
-                    points.append(point)
-                    triangle_ids.append(prim_ids[v, u])
+        mask         = (~np.isinf(t_hit)) & (t_hit >= self.near) & (t_hit <= self.far)
+        depth_image  = np.where(mask, t_hit, 0).astype(np.float32)
+
+        # Punkte vektorisiert berechnen (kein Python-Loop mehr)
+        pts  = (cam_pos + t_hit[mask, np.newaxis] * ray_dirs[mask]).astype(np.float32)
+        tids = prim_ids[mask].astype(np.int32)
 
         extrinsic = self.get_extrinsic(camera_pos, target_pos, up_vector)
-
-        pts  = np.array(points)       if points       else np.zeros((0, 3))
-        tids = np.array(triangle_ids) if triangle_ids else np.zeros(0, dtype=int)
-
         return pts, depth_image, extrinsic, tids
 
 if __name__ == "__main__":

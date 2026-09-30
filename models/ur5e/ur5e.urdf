@@ -1,0 +1,116 @@
+<?xml version="1.0"?>
+<robot name="ur5e">
+
+  <link name="base_link">
+    <visual>
+      <geometry><cylinder radius="0.075" length="0.1"/></geometry>
+      <origin xyz="0 0 0.05" rpy="0 0 0"/>
+    </visual>
+    <inertial><mass value="4.0"/><inertia ixx="0.01" iyy="0.01" izz="0.01" ixy="0" ixz="0" iyz="0"/></inertial>
+  </link>
+
+  <link name="shoulder_link">
+    <visual>
+      <geometry><sphere radius="0.06"/></geometry>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+    </visual>
+    <inertial><mass value="3.7"/><inertia ixx="0.01" iyy="0.01" izz="0.01" ixy="0" ixz="0" iyz="0"/></inertial>
+  </link>
+
+  <joint name="shoulder_pan_joint" type="revolute">
+    <parent link="base_link"/>
+    <child link="shoulder_link"/>
+    <origin xyz="0 0 0.1625" rpy="0 0 0"/>
+    <axis xyz="0 0 1"/>
+    <limit lower="-6.283" upper="6.283" effort="330" velocity="2.094"/>
+  </joint>
+
+  <link name="upper_arm_link">
+    <visual>
+      <geometry><cylinder radius="0.04" length="0.425"/></geometry>
+      <origin xyz="0 0 0.2125" rpy="0 0 0"/>
+    </visual>
+    <inertial><mass value="8.393"/><inertia ixx="0.1" iyy="0.1" izz="0.01" ixy="0" ixz="0" iyz="0"/></inertial>
+  </link>
+
+  <joint name="shoulder_lift_joint" type="revolute">
+    <parent link="shoulder_link"/>
+    <child link="upper_arm_link"/>
+    <origin xyz="0 0.138 0" rpy="0 1.5708 0"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-6.283" upper="6.283" effort="330" velocity="2.094"/>
+  </joint>
+
+  <link name="forearm_link">
+    <visual>
+      <geometry><cylinder radius="0.03" length="0.3922"/></geometry>
+      <origin xyz="0 0 0.1961" rpy="0 0 0"/>
+    </visual>
+    <inertial><mass value="2.275"/><inertia ixx="0.05" iyy="0.05" izz="0.005" ixy="0" ixz="0" iyz="0"/></inertial>
+  </link>
+
+  <joint name="elbow_joint" type="revolute">
+    <parent link="upper_arm_link"/>
+    <child link="forearm_link"/>
+    <origin xyz="0 -0.131 0.425" rpy="0 0 0"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-3.1415" upper="3.1415" effort="150" velocity="3.1415"/>
+  </joint>
+
+  <link name="wrist_1_link">
+    <visual>
+      <geometry><sphere radius="0.04"/></geometry>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+    </visual>
+    <inertial><mass value="1.219"/><inertia ixx="0.005" iyy="0.005" izz="0.005" ixy="0" ixz="0" iyz="0"/></inertial>
+  </link>
+
+  <joint name="wrist_1_joint" type="revolute">
+    <parent link="forearm_link"/>
+    <child link="wrist_1_link"/>
+    <origin xyz="0 0.127 0.3922" rpy="0 1.5708 0"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-6.283" upper="6.283" effort="54.0" velocity="3.1415"/>
+  </joint>
+
+  <link name="wrist_2_link">
+    <visual>
+      <geometry><sphere radius="0.035"/></geometry>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+    </visual>
+    <inertial><mass value="1.219"/><inertia ixx="0.005" iyy="0.005" izz="0.005" ixy="0" ixz="0" iyz="0"/></inertial>
+  </link>
+
+  <joint name="wrist_2_joint" type="revolute">
+    <parent link="wrist_1_link"/>
+    <child link="wrist_2_link"/>
+    <origin xyz="0 0.1149 0" rpy="0 0 0"/>
+    <axis xyz="0 0 1"/>
+    <limit lower="-6.283" upper="6.283" effort="54.0" velocity="3.1415"/>
+  </joint>
+
+  <link name="wrist_3_link">
+    <visual>
+      <geometry><sphere radius="0.03"/></geometry>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+    </visual>
+    <inertial><mass value="0.1889"/><inertia ixx="0.001" iyy="0.001" izz="0.001" ixy="0" ixz="0" iyz="0"/></inertial>
+  </link>
+
+  <joint name="wrist_3_joint" type="revolute">
+    <parent link="wrist_2_link"/>
+    <child link="wrist_3_link"/>
+    <origin xyz="0 0.1157 0" rpy="0 0 0"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-6.283" upper="6.283" effort="54.0" velocity="3.1415"/>
+  </joint>
+
+  <link name="tool0"/>
+
+  <joint name="ee_fixed_joint" type="fixed">
+    <parent link="wrist_3_link"/>
+    <child link="tool0"/>
+    <origin xyz="0 0.1149 0" rpy="1.5708 0 1.5708"/>
+  </joint>
+
+</robot>
