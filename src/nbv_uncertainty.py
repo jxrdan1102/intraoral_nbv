@@ -16,37 +16,35 @@ class IslerBase(NBVPlanner):
         return o3d.geometry.KDTreeFlann(pcd), pcd
 
     def _ray_voxels(self, cam_pos, pts):
-        """
-        Für jeden Punkt: bestimme ob er ein Rear-Side-Voxel ist.
-        Vereinfachung: prüfe ob ein bekannter Voxel zwischen
-        Kamera und Punkt liegt (Strahl-Okklusionscheck).
-        """
-        tree, _ = self._get_known_tree()
+        tree, pcd = self._get_known_tree()
         if tree is None:
             return np.zeros(len(pts), dtype=bool)
 
         cam = np.array(cam_pos)
+        known_pts = np.asarray(pcd.points)  # (M, 3)
+        thresh = self.tsdf_map.voxel_size * 2
+
+        # Distanzen aller bekannten Punkte zur Kamera
+        dists_known = np.linalg.norm(known_pts - cam, axis=1)  # (M,)
+
         is_rear = np.zeros(len(pts), dtype=bool)
-        voxel_size = self.tsdf_map.voxel_size
 
         for i, pt in enumerate(pts):
-            direction = pt - cam
-            dist_total = np.linalg.norm(direction)
-            if dist_total < 1e-8:
-                continue
-            direction_norm = direction / dist_total
+            dist_pt = np.linalg.norm(pt - cam)
+            direction = (pt - cam) / (dist_pt + 1e-8)
 
-            # Prüfe ob bekannter Voxel auf dem Strahl zwischen Kamera und Punkt
-            # Sampele mehrere Punkte entlang des Strahls
-            n_steps = int(dist_total / voxel_size)
-            for step in range(1, max(n_steps, 1)):
-                sample = cam + direction_norm * step * voxel_size
-                k, _, _ = tree.search_radius_vector_3d(
-                    sample, voxel_size * 1.5
-                )
-                if k > 0:
-                    is_rear[i] = True
-                    break
+            # Nur bekannte Punkte die näher an der Kamera sind
+            mask = dists_known < dist_pt
+            if not np.any(mask):
+                continue
+
+            cands = known_pts[mask] - cam       # (K, 3)
+            proj  = cands @ direction            # (K,)
+            perp  = cands - proj[:, None] * direction
+            perp_dist = np.linalg.norm(perp, axis=1)  # (K,)
+
+            if np.any(perp_dist < thresh):
+                is_rear[i] = True
 
         return is_rear
 
@@ -70,25 +68,15 @@ class OcclusionAwareNBV(IslerBase):
         voxel_size = self.tsdf_map.voxel_size
         cam = np.array(cam_pos)
 
-        entropy_sum = 0.0
-        for pt in pts:
-            voxel_idx = tuple(
-                np.floor(pt / voxel_size).astype(int)
-            )
-            # Belegungswahrscheinlichkeit
-            p = 0.5 if voxel_idx not in known else 0.9
+        voxel_idx = [tuple(v) for v in np.floor(pts / voxel_size).astype(int)]
+        p_vals = np.where([v in known for v in voxel_idx], 0.9, 0.5)
+        p_vals = np.clip(p_vals, 1e-6, 1 - 1e-6)
+        entropy = -p_vals * np.log(p_vals) - (1 - p_vals) * np.log(1 - p_vals)
 
-            # Entropie: H = -p*log(p) - (1-p)*log(1-p)
-            p = np.clip(p, 1e-6, 1 - 1e-6)
-            entropy = -p * np.log(p) - (1-p) * np.log(1-p)
+        dists = np.linalg.norm(pts - cam, axis=1)
+        visibility = np.exp(-dists / 0.020)
 
-            # Sichtbarkeitsgewichtung: weiter weg = weniger sichtbar
-            dist = np.linalg.norm(pt - cam)
-            visibility = np.exp(-dist / 0.020)
-
-            entropy_sum += entropy * visibility
-
-        score = entropy_sum / max(len(pts), 1)
+        score = np.sum(entropy * visibility) / max(len(pts), 1)
         return score, pts, tids
 
 
@@ -129,21 +117,15 @@ class RearSideVoxelNBV(IslerBase):
         known = self.tsdf_map.known_voxels
         voxel_size = self.tsdf_map.voxel_size
 
-        # Nur neue Punkte bewerten
-        new_pts = [
-            pt for pt in pts
-            if tuple(np.floor(pt / voxel_size).astype(int)) not in known
-        ]
+        voxel_idx = [tuple(v) for v in np.floor(pts / voxel_size).astype(int)]
+        is_new = np.array([v not in known for v in voxel_idx])
+        new_pts = pts[is_new]
 
-        if not new_pts:
+        if len(new_pts) == 0:
             return 0, pts, tids
 
-        # Rear Side: liegt ein bekannter Voxel direkt vor diesem Punkt
-        # (zwischen Kamera und Punkt)?
-        is_rear = self._ray_voxels(cam_pos, np.array(new_pts))
-        rear_count = is_rear.sum()
-
-        score = rear_count / max(len(pts), 1)
+        is_rear = self._ray_voxels(cam_pos, new_pts)
+        score = is_rear.sum() / max(len(pts), 1)
         return score, pts, tids
 
 
@@ -164,28 +146,18 @@ class RearSideEntropyNBV(IslerBase):
         known = self.tsdf_map.known_voxels
         voxel_size = self.tsdf_map.voxel_size
 
-        new_pts = np.array([
-            pt for pt in pts
-            if tuple(np.floor(pt / voxel_size).astype(int)) not in known
-        ])
+        voxel_idx = [tuple(v) for v in np.floor(pts / voxel_size).astype(int)]
+        is_new = np.array([v not in known for v in voxel_idx])
+        new_pts = pts[is_new]
 
         if len(new_pts) == 0:
             return 0, pts, tids
 
         is_rear = self._ray_voxels(cam_pos, new_pts)
-
-        entropy_sum = 0.0
-        for pt, rear in zip(new_pts, is_rear):
-            if rear:
-                # Unsicherheit = 0.5 (unbekannter Voxel)
-                p = 0.5
-                p = np.clip(p, 1e-6, 1-1e-6)
-                entropy = -p * np.log(p) - (1-p) * np.log(1-p)
-                entropy_sum += entropy
-
+        # Entropie bei p=0.5 ist konstant ln(2)
+        entropy_sum = is_rear.sum() * (-0.5 * np.log(0.5) - 0.5 * np.log(0.5))
         score = entropy_sum / max(len(pts), 1)
         return score, pts, tids
-
 
 class ProximityCountNBV(IslerBase):
     """
@@ -207,29 +179,21 @@ class ProximityCountNBV(IslerBase):
 
         known = self.tsdf_map.known_voxels
         voxel_size = self.tsdf_map.voxel_size
-
         tree, _ = self._get_known_tree()
-        if tree is None:
-            new_count = self.tsdf_map.count_new_voxels(pts)
-            return new_count / max(len(pts), 1), pts, tids
+
+        voxel_idx = [tuple(v) for v in np.floor(pts / voxel_size).astype(int)]
+        is_new = np.array([v not in known for v in voxel_idx])
+        new_pts = pts[is_new]
+
+        if len(new_pts) == 0 or tree is None:
+            return self.tsdf_map.count_new_voxels(pts) / max(len(pts), 1), pts, tids
 
         proximity_sum = 0.0
-        for pt in pts:
-            voxel_idx = tuple(
-                np.floor(pt / voxel_size).astype(int)
-            )
-            if voxel_idx in known:
-                continue
-
-            # Wie nah ist bekannte Oberfläche?
-            k, _, dist2 = tree.search_radius_vector_3d(
-                pt, self.proximity_radius
-            )
+        for pt in new_pts:
+            k, _, dist2 = tree.search_radius_vector_3d(pt, self.proximity_radius)
             if k > 0:
-                # Näher = höherer Wert
                 min_dist = np.sqrt(dist2[0])
-                proximity_val = 1.0 - min_dist / self.proximity_radius
-                proximity_sum += proximity_val
+                proximity_sum += 1.0 - min_dist / self.proximity_radius
 
         score = proximity_sum / max(len(pts), 1)
         return score, pts, tids
