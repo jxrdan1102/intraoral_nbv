@@ -216,3 +216,20 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+__pycache__/
+*.pyc
+*.zip
+*.ply
+src/results/
+results/meshes/
+rekonstruktion.stl
+*.npz
+main.pdf
+
+models/mund_spalt10/
+models/mund_spalt20/
+models/LowerJaw_offen.stl
+models/Mundraum_offen.stl
+models/Mundraum_Okklusion.stl
+models/*_meta.json

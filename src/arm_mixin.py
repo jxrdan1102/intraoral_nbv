@@ -3,6 +3,7 @@ import os
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "tools"))
 
 import numpy as np
+import oral_cavity
 from robot_arm import UR5eArm
 
 
@@ -23,12 +24,43 @@ class ArmMixin:
         print(f"Arm-Basis: {base_position}")
 
     def generate_candidates(self, n=400):
-        """Zufälliger Abstand [10–25mm], IK-Check erst in select_nbv."""
+        """70% aus ungesehenen Dreiecken, 30% zufällig — IK-Check erst in select_nbv."""
         rng = np.random.default_rng(seed=None)
-        ref_pcd = self.scene.mesh.sample_points_uniformly(number_of_points=n)
-        points  = np.asarray(ref_pcd.points)
-        normals = np.asarray(ref_pcd.normals)
-        dists   = rng.uniform(0.010, 0.025, size=n)
+        all_triangles = np.asarray(self.scene.mesh.triangles)
+        all_vertices  = np.asarray(self.scene.mesh.vertices)
+        all_normals   = np.asarray(self.scene.mesh.triangle_normals)
+
+        seen = self.tsdf_map.hit_triangles
+        all_ids = np.arange(len(all_triangles))
+        unseen_ids = np.setdiff1d(all_ids, list(seen)) if seen else all_ids
+
+        n_unseen = int(n * 0.7) if len(unseen_ids) > 0 else 0
+        n_random = n - n_unseen
+
+        def sample_from_ids(ids, count):
+            chosen = rng.choice(ids, size=min(count, len(ids)), replace=True)
+            tris = all_triangles[chosen]
+            # Zufälliger Punkt im Dreieck (barycentric)
+            r1 = rng.random(len(chosen)); r2 = rng.random(len(chosen))
+            mask = r1 + r2 > 1; r1[mask] = 1 - r1[mask]; r2[mask] = 1 - r2[mask]
+            v0 = all_vertices[tris[:, 0]]
+            v1 = all_vertices[tris[:, 1]]
+            v2 = all_vertices[tris[:, 2]]
+            pts = v0 + r1[:, None] * (v1 - v0) + r2[:, None] * (v2 - v0)
+            norms = all_normals[chosen]
+            return pts, norms
+
+        points_list, normals_list = [], []
+        if n_unseen > 0:
+            p, nm = sample_from_ids(unseen_ids, n_unseen)
+            points_list.append(p); normals_list.append(nm)
+        if n_random > 0:
+            p, nm = sample_from_ids(all_ids, n_random)
+            points_list.append(p); normals_list.append(nm)
+
+        points  = np.vstack(points_list)
+        normals = np.vstack(normals_list)
+        dists   = rng.uniform(0.010, 0.025, size=len(points))
 
         candidates = []
         for pt, normal, dist in zip(points, normals, dists):
@@ -56,8 +88,13 @@ class ArmMixin:
             if too_close:
                 continue
 
+            ok, cam_pos, _ = oral_cavity.find_reachable_view(cam_pos, target_pos)   # ggf. gekippt (MAX_TILT_DEG)
+            if not ok:
+                continue  # Scanner kollidiert mit Mundraum/Zähnen
             if not self.arm.is_reachable(cam_pos, target_pos):
                 continue
+            if oral_cavity.arm_pose_collides(self.arm):
+                continue  # Scanner/Arm in der IK-Pose kollidiert
 
             reachable_count += 1
             score, pts, _ = self.score_candidate(cam_pos, target_pos)
@@ -96,8 +133,13 @@ class ArmMixin:
             t_start = time.time()
             print(f"Scan: {name}")
 
+            if not oral_cavity.is_reachable(cam_pos, target_pos)[0]:
+                continue  # Scanner kollidiert mit Mundraum/Zähnen
             if not self.arm.is_reachable(cam_pos, target_pos):
                 print(f"  ✗ nicht erreichbar, überspringe\n")
+                continue
+            if oral_cavity.arm_pose_collides(self.arm):
+                print(f"  ✗ Scanner/Arm kollidiert, überspringe\n")
                 continue
 
             self._move_arm_and_track(cam_pos, target_pos)

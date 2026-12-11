@@ -45,7 +45,7 @@ methods = [
     #("Uncertainty: RearEntropy Arm",RearSideEntropyArm,  ARM,                                   0.001),
     #("Uncertainty: Proximity Arm", ProximityCountArm,    {**ARM, "proximity_radius": 0.003},    0.001),
     ("Sampling Standard Arm",     SamplingStandardArm,   {**ARM, "dist_ref": 0.030},            0.00001),
-    ("Sampling HRT Arm",          SamplingHRTArm,        {**ARM, "dist_ref": 0.030},            0.00001),
+    #("Sampling HRT Arm",          SamplingHRTArm,        {**ARM, "dist_ref": 0.030},            0.00001),
 ]
 
 def run_method(name, planner_class, scene, scanner,
@@ -57,6 +57,7 @@ def run_method(name, planner_class, scene, scanner,
     o3d.utility.random.seed(42)
     tsdf = TSDFMap(scanner, voxel_size=0.001)
     planner = planner_class(scene, scanner, tsdf, **kwargs)
+    planner.tsdf = tsdf
 
     t_total = time.time()
     history = planner.run(
@@ -72,7 +73,32 @@ def run_method(name, planner_class, scene, scanner,
           f"Ø {avg_t:.2f}s/Scan, "
           f"Gesamt: {t_total:.0f}s")
 
-    return history, avg_t, t_total
+    # STL speichern
+    safe_name = name.replace(" ", "_").replace(":", "")
+    os.makedirs("results/meshes", exist_ok=True)
+    mesh = planner.tsdf.get_mesh()
+    stl_path = f"results/meshes/{safe_name}.stl"
+    o3d.io.write_triangle_mesh(stl_path, mesh)
+
+    # Hausdorff-Distanz zum Original
+    # STL ist in mm, TSDF-Mesh in Metern → STL skalieren + Mittelpunkte angleichen
+    # Referenz = gescannte Szene (Oberkiefer bzw. Ober- + Unterkiefer), bereits in Metern
+    ref_mesh = o3d.geometry.TriangleMesh(scene.mesh)
+    # Mittelpunkte angleichen
+    rec_center = mesh.get_center()
+    ref_center = ref_mesh.get_center()
+    ref_mesh.translate(rec_center - ref_center)
+    ref_pcd = ref_mesh.sample_points_uniformly(number_of_points=100_000)
+    rec_pcd = mesh.sample_points_uniformly(number_of_points=100_000)
+    d1 = np.asarray(ref_pcd.compute_point_cloud_distance(rec_pcd))
+    d2 = np.asarray(rec_pcd.compute_point_cloud_distance(ref_pcd))
+    hausdorff = max(d1.max(), d2.max()) * 1000  # → mm
+    mean_dist = (d1.mean() + d2.mean()) / 2 * 1000  # → mm
+
+    print(f"   STL: {stl_path}")
+    print(f"   Hausdorff: {hausdorff:.2f}mm, Ø Abstand: {mean_dist:.3f}mm")
+
+    return history, avg_t, t_total, hausdorff, mean_dist
 
 
 if __name__ == "__main__":
@@ -80,19 +106,23 @@ if __name__ == "__main__":
     scanner = VirtualScanner(scene)
     scanner.voxel_size = 0.001
 
-    results   = {}
-    avg_times = {}
-    tot_times = {}
+    results     = {}
+    avg_times   = {}
+    tot_times   = {}
+    hausdorffs  = {}
+    mean_dists  = {}
 
     for name, cls, kwargs, min_gain in methods:
-        history, avg_t, t_total = run_method(
+        history, avg_t, t_total, hd, md = run_method(
             name, cls, scene, scanner,
             kwargs=kwargs, min_gain=min_gain,
             target_coverage=90.0
         )
-        results[name]   = history
-        avg_times[name] = avg_t
-        tot_times[name] = t_total
+        results[name]    = history
+        avg_times[name]  = avg_t
+        tot_times[name]  = t_total
+        hausdorffs[name] = hd
+        mean_dists[name] = md
 
     # ── Plot 1: Coverage über Scans ──────────────────────────────────────────
     colors = [
@@ -145,14 +175,16 @@ if __name__ == "__main__":
     print("\nVergleichs-Plot gespeichert")
 
     # ── Zusammenfassung ───────────────────────────────────────────────────────
-    print("\n" + "="*70)
+    print("\n" + "="*90)
     print(f"{'Methode':<40} {'Scans':>6} {'Coverage':>10} "
-          f"{'Ø Zeit':>8} {'Gesamt':>8}")
-    print("-"*70)
+          f"{'Ø Zeit':>8} {'Gesamt':>8} {'Hausdorff':>11} {'Ø Abst':>8}")
+    print("-"*90)
     for name in results.keys():
         h = results[name]
         print(f"{name:<40} {len(h):>6} {h[-1]:>9.1f}% "
               f"{avg_times[name]:>7.2f}s "
-              f"{tot_times[name]:>7.0f}s")
+              f"{tot_times[name]:>7.0f}s "
+              f"{hausdorffs[name]:>10.2f}mm "
+              f"{mean_dists[name]:>7.3f}mm")
 
     scene.disconnect()

@@ -13,6 +13,10 @@ open3d = ">=0.19.0"
 matplotlib = ">=3.9.0"
 robot-descriptions = "^3.2.0"
 xacrodoc = "^2.0.1"
+meshcat = "^0.3.2"
+yourdfpy = "^0.0.60"
+trimesh = "^5.1.1"
+scikit-image = "^0.26.0"
 
 [build-system]
 requires = ["poetry-core>=2.0.0,<3.0.0"]
